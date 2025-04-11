@@ -1,0 +1,192 @@
+pipeline {
+    agent any
+    
+    environment {
+        // Application configuration
+        APP_NAME = 'demo-app'
+        // If using Docker Hub
+        DOCKER_REGISTRY = 'your-docker-hub-username'
+        // If using ECR
+        // ECR_REPOSITORY = '123456789012.dkr.ecr.us-east-1.amazonaws.com/demo-app'
+        
+        // Versioning
+        GIT_COMMIT_SHORT = sh(script: "git rev-parse --short HEAD", returnStdout: true).trim()
+        IMAGE_TAG = "${env.BUILD_NUMBER}-${GIT_COMMIT_SHORT}"
+        
+        // AWS configuration
+        AWS_REGION = 'us-east-1'
+        EKS_CLUSTER_NAME = 'your-eks-cluster-name'
+        
+        // Docker Hub credentials
+        DOCKER_CREDENTIALS = credentials('docker-hub-credentials')
+        // AWS credentials
+        AWS_CREDENTIALS = credentials('aws-credentials')
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                // Clean workspace and checkout code
+                cleanWs()
+                checkout scm
+                echo "Checked out code at commit ${GIT_COMMIT_SHORT}"
+            }
+        }
+        
+        stage('Build Docker Image') {
+            steps {
+                dir('app') {
+                    sh 'docker build -t ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG} .'
+                    sh 'docker tag ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG} ${DOCKER_REGISTRY}/${APP_NAME}:latest'
+                }
+            }
+        }
+        
+        stage('Run Tests') {
+            steps {
+                dir('app') {
+                    // Install Python dependencies for testing
+                    sh 'pip install pytest pytest-flask'
+                    sh 'pip install -r requirements.txt'
+                    
+                    // Add some basic tests (these would be in a separate file in a real project)
+                    writeFile file: 'test_app.py', text: '''
+                        import pytest
+                        from app import app as flask_app
+
+                        @pytest.fixture
+                        def app():
+                            return flask_app
+
+                        @pytest.fixture
+                        def client(app):
+                            return app.test_client()
+
+                        def test_index(client):
+                            response = client.get('/')
+                            assert response.status_code == 200
+                            assert b'status' in response.data
+
+                        def test_health(client):
+                            response = client.get('/health')
+                            assert response.status_code == 200
+                            assert b'OK' in response.data
+                    '''
+                    
+                    // Run tests
+                    sh 'python -m pytest test_app.py -v'
+                }
+            }
+        }
+        
+        stage('Push Docker Image') {
+            steps {
+                // Log in to Docker Hub
+                sh 'echo "${DOCKER_CREDENTIALS_PSW}" | docker login -u "${DOCKER_CREDENTIALS_USR}" --password-stdin'
+                
+                // Push the Docker image
+                sh 'docker push ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG}'
+                sh 'docker push ${DOCKER_REGISTRY}/${APP_NAME}:latest'
+                
+                // Alternative for ECR
+                // sh 'aws ecr get-login-password --region ${AWS_REGION} | docker login --username AWS --password-stdin ${ECR_REPOSITORY}'
+                // sh 'docker push ${ECR_REPOSITORY}:${IMAGE_TAG}'
+                // sh 'docker push ${ECR_REPOSITORY}:latest'
+            }
+        }
+        
+        stage('Deploy to EKS') {
+            steps {
+                // Configure AWS credentials
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', 
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+                    
+                    // Update kubeconfig for EKS access
+                    sh 'aws eks update-kubeconfig --name ${EKS_CLUSTER_NAME} --region ${AWS_REGION} --profile cg-dev'
+                    
+                    // Update container image in deployment file
+                    dir('kubernetes') {
+                        sh """
+                            sed -i 's|\${YOUR_DOCKER_REGISTRY}/demo-app:latest|${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG}|g' deployment.yaml
+                            
+                            # Apply Kubernetes manifests
+                            kubectl apply -f namespace.yaml
+                            kubectl apply -f configmap.yaml
+                            kubectl apply -f secret.yaml
+                            kubectl apply -f deployment.yaml
+                            kubectl apply -f service.yaml
+                            kubectl apply -f ingress.yaml
+                            
+                            # Wait for deployment to complete
+                            kubectl rollout status deployment/demo-app -n demo-app
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Verification') {
+            steps {
+                withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', 
+                                  credentialsId: 'aws-credentials',
+                                  accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                                  secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+                    
+                    sh '''
+                        # Get service information
+                        echo "Deployment Info:"
+                        kubectl get pods -n demo-app
+                        kubectl get svc -n demo-app
+                        kubectl get ingress -n demo-app
+                    '''
+                }
+            }
+        }
+    }
+
+   stage('Deploy Monitoring') {
+    steps {
+        withCredentials([[$class: 'AmazonWebServicesCredentialsBinding', 
+                          credentialsId: 'aws-credentials',
+                          accessKeyVariable: 'AWS_ACCESS_KEY_ID',
+                          secretKeyVariable: 'AWS_SECRET_ACCESS_KEY']]) {
+            
+            sh '''
+                # Deploy monitoring stack
+                cd scripts
+                chmod +x deploy-monitoring.sh
+                ./deploy-monitoring.sh
+                
+                # Wait a bit for resources to be available
+                sleep 10
+                
+                # Check deployment status
+                kubectl get pods -n monitoring
+                kubectl get svc -n monitoring
+                kubectl get ingress -n monitoring
+            '''
+        }
+    }
+}
+    
+    post {
+        always {
+            // Clean up local Docker images to save space
+            sh 'docker rmi ${DOCKER_REGISTRY}/${APP_NAME}:${IMAGE_TAG} || true'
+            sh 'docker rmi ${DOCKER_REGISTRY}/${APP_NAME}:latest || true'
+            
+            // Logout from Docker registry
+            sh 'docker logout'
+        }
+        
+        success {
+            echo "Pipeline completed successfully! Application is deployed to EKS."
+        }
+        
+        failure {
+            echo "Pipeline failed. Please check the logs for details."
+        }
+    }
+}
